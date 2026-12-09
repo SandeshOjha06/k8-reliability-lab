@@ -67,3 +67,67 @@ and postmortems) are the product; the app is only a vehicle.
 - Considered: 6 GB (2 GB control plane + 4 GB for a single worker).
 - Cost: about 3 GB left for the desktop, so lab sessions run with browsers closed.
 - Why: the extra worker is what makes a node-failure experiment possible.
+
+
+
+## Section 3: App and architecture
+
+### Architecture
+
+```text
+load script --> api (Go, 2 replicas) --> backend (Go, 2 replicas) --> redis (1 replica, PVC)
+                   |                          |
+                   +-- /metrics --------------+--> Prometheus --> Grafana
+```
+
+### Components
+
+- **api:** takes HTTP requests, calls `backend` and returns the result.
+  It must return a 5xx when `backend` fails. Exposes request count, latency
+  and errors at `/metrics`.
+- **backend:** increments a counter in Redis. Has a deliberate slow-mode
+  switch to create latency on demand, and an endpoint that allocates memory
+  for fault 5.
+- **redis:** one replica with a PVC (a request for disk that survives
+  rescheduling). It is the stateful piece that keeps failures realistic.
+
+### Cluster rules
+
+- **Spread:** a rule so the replicas of each service land on different
+  workers. Without it, a node-failure test can prove nothing.
+- **Kubeconfig:** a separate file for this cluster, selected explicitly,
+  so no command can hit another cluster by accident.
+
+### Platform choices
+
+- Ubuntu 24.04 LTS for the VMs.
+- containerd as the container runtime.
+- Flannel as the network add-on.
+- Kustomize for manifests.
+- Kubernetes version: the current supported release on kubernetes.io,
+  chosen at build time.
+
+### Decision log
+
+- Chose: Flannel.
+- Considered: Calico.
+- Cost: Flannel does not enforce NetworkPolicy (to verify), so a
+  NetworkPolicy experiment would need Calico later.
+- Why: simpler and lighter on memory, which is the tightest constraint.
+
+load script --> api (Go, 2 replicas) --> backend (Go, 2 replicas) --> redis
+(1 replica, PVC)
+| |
++-- /metrics --------------+--> Prometheus --> Grafana
+
+
+api: takes HTTP requests, calls backend, returns a result. It must return 5xx when backend fails. Exposes request count, latency and errors at /metrics.
+
+backend: increments a counter in Redis. Has a deliberate slow mode switch to create latency on demand, and an endpoint that alocates memory for fault.
+
+redis: one replica with a PVC (a request for disk that survives rescheduling). It is the
+stateful piece that keeps failures realistic.
+
+Spread: a rule so replicas of each service land on different workers. Without it a nodefailure test can prove nothing
+
+Kubeconfig: a separate file for this cluster, selected explicitly, so no command can hit another cluster by accident
