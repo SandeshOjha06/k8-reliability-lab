@@ -294,3 +294,56 @@ and a 99% SLO allows 180 failures.
 - Cost: slow degradation and single-replica crash loops do not page anyone.
 - Why: one alert keeps memory and tuning time down. The restart panel on the
   dashboard covers the gap, and a second alert is a cut-line item.
+## Section 6: Failure scenarios
+
+Write a hypothesis before each run: what you expect and where you will see it
+(which graph or command). Compare it with what happened in the postmortem.
+
+### Must-do
+
+| # | Fault | How to inject | Prediction (written before running) |
+|---|---|---|---|
+| 2 | Lose a worker abruptly | Stop that VM | Pods reschedule after roughly five minutes (to verify), but the Service stops routing to dead pods sooner |
+| 3 | Wrong Service selector | Edit the selector | Pods stay Running and Ready, the Service has zero endpoints, nearly all requests fail, burn rate about 100, alert fires within the short window |
+| 5a | Memory limit hit, rarely used endpoint | Low limit on `backend` plus the memory-allocating endpoint | One replica is OOMKilled and crash-loops, the other serves, a few requests fail, the SLO barely moves, the alert stays silent; the restart panel shows it |
+| 5b | Memory limit hit, endpoint hit by every request | Same, with load on that endpoint | Both replicas crash-loop, nearly all requests fail, burn rate far past the threshold, the alert fires within the short window |
+| 6 | Packet loss and delay between nodes | `tc netem` inside a worker VM | p95 rises and a small share of requests fail; the fast-burn alert does not fire |
+
+### Stretch
+
+- **1:** kill one `backend` pod.
+- **4:** DNS down, by scaling CoreDNS to zero. Flannel does not enforce
+  NetworkPolicy (to verify), so a NetworkPolicy experiment would need Calico.
+- **7:** bad deploy via GitOps, using an image tag that does not exist. The old
+  pods keep serving and Argo CD shows the app unhealthy.
+
+### Key concepts
+
+- **Fault 3:** a Service finds pods through its `spec.selector`, which must
+  match the pods' `metadata.labels` (key and value). The selector may be a
+  subset of the pod's labels. A Deployment has its own separate selector.
+  With a mismatch the pods look healthy and the failure appears only in the
+  error ratio. Check with `kubectl get endpoints backend`.
+- **Fault 5:** a request is what the scheduler reserves, a limit is the
+  ceiling, and a container over its limit is killed (`OOMKilled`, shown under
+  Last State in `kubectl describe pod`). Repeated crashes give
+  `CrashLoopBackOff` with growing delays. The SLO measures user impact, not
+  cause, so the same OOM kill gives opposite alert results depending on how
+  many replicas it takes out.
+
+### Postmortem template (one page per fault)
+
+1. Hypothesis (written before running)
+2. What actually happened
+3. How I detected it
+4. How I diagnosed it, step by step
+5. Root cause
+6. What I would change (alert, config or runbook entry)
+
+### Decision log
+
+- Chose: faults 2, 3, 5a, 5b and 6 as must-do.
+- Considered: pod kill, DNS failure and bad deploy as must-do.
+- Cost: no DNS or GitOps-failure findings unless time allows.
+- Why: the chosen five cover node failure, a Service bug, a resource limit and
+  the network, which fits the cloud-networking direction.
