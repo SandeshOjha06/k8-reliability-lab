@@ -220,3 +220,77 @@ This architecture provides two primary advantages:
 
     Outbound-only network access: The cluster initiates all connections outbound to fetch updates and requires no inbound network exposure. This allows external CI runners (such as GitHub Actions) to trigger deployments without needing direct network reachability to local or private virtual machines.
 
+
+## Section 5: Observability
+
+### Definitions
+
+- **SLI (service level indicator):** a quantitative measurement of service
+  behavior from the user's perspective, such as the fraction of requests that
+  do not return a 5xx, or the fraction that finish under a latency threshold.
+- **SLO (service level objective):** the target an SLI must meet over a
+  compliance window, for example at least 99% availability over 30 days.
+- **Error budget:** the unreliability the SLO allows, 100% minus the SLO.
+  A 99% SLO gives a 1% error budget over the window.
+- **Burn rate:** the observed error rate divided by the error rate the SLO
+  allows: burn rate = observed error rate / (1 - SLO). A burn rate of 1
+  spends the whole budget exactly at the end of the window. Higher values
+  spend it proportionally faster.
+
+### Why alert on burn rate
+
+Burn-rate alerting ties paging to the reliability promise and to time, not to
+a context-free failure percentage. A static error-rate threshold treats ten
+seconds of 5% errors the same as ten hours of it, so it either pages on harmless
+blips or misses a slow budget drain. Measuring how fast the budget is being
+spent, across a paired long and short window, fires only when an ongoing
+failure genuinely threatens the SLO within a bounded time.
+
+### Indicators and objectives
+
+| Item | Decision |
+|---|---|
+| SLI 1 (availability) | Fraction of `api` requests that do not return a 5xx. 4xx responses are client errors and do not count against the budget. |
+| SLI 2 (latency) | Fraction of `api` requests that finish in under 300 ms |
+| SLO 1 | 99% availability, provisional until the baseline run |
+| SLO 2 | 95% of requests under 300 ms. Measured and graphed, no alert |
+
+### The alert
+
+- One fast burn-rate alert on availability. It fires when the burn rate is
+  above the threshold in both a long and a short window.
+- Threshold: about 14.4 (from memory of the SRE Workbook, to verify).
+- Window: 30 minutes in the lab, so alerts fire in minutes. Real services use
+  days. This is a deliberate trade-off to state in the write-up.
+
+### Baseline first
+
+Run the load script for an hour with no faults. Record the success ratio and
+p95 latency, then set the SLOs below what the baseline achieves.
+
+### Dashboard
+
+Request rate, error ratio, latency percentiles, pod restarts per service,
+node memory.
+
+### Components
+
+Prometheus, Grafana, kube-state-metrics, node-exporter, with short retention
+(about two days). Left out: a logging stack, tracing, Alertmanager (at first).
+
+### Illustrative arithmetic (not measurements)
+
+At 10 requests per second over a 30-minute window there are 18,000 requests,
+and a 99% SLO allows 180 failures.
+
+- Everything fails: burn rate about 100, budget gone in about 18 seconds.
+- 5% of requests fail: burn rate 5. A fast-burn alert at about 14.4 would not
+  fire. That blind spot is the expected finding for fault 6.
+
+### Decision log
+
+- Chose: alert on availability burn rate only.
+- Considered: alerting on latency too, and on pod restarts.
+- Cost: slow degradation and single-replica crash loops do not page anyone.
+- Why: one alert keeps memory and tuning time down. The restart panel on the
+  dashboard covers the gap, and a second alert is a cut-line item.
