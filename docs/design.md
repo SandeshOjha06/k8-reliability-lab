@@ -131,3 +131,92 @@ stateful piece that keeps failures realistic.
 Spread: a rule so replicas of each service land on different workers. Without it a nodefailure test can prove nothing
 
 Kubeconfig: a separate file for this cluster, selected explicitly, so no command can hit another cluster by accident
+
+## Section 4: Delivery model
+
+### Decision
+
+GitOps with Argo CD.
+Fallback: a self-hosted GitHub runner on one worker.
+
+### Why
+
+In a pull-based model, the CI pipeline holds no cluster credential. Argo CD,
+running inside the cluster, pulls the desired state from the deploy repo.
+For a public repo it needs no credential; for a private one it uses a
+read-only token.
+
+- **Credentials are moved and weakened, not eliminated.** The cluster needs
+  only read access to the deploy repo. CI needs write access to that one
+  repo and nothing else, so the deploy-repo token is the secret to protect.
+- **Outbound-only networking.** The cluster initiates every connection, so it
+  needs no inbound exposure. GitHub's runners cannot reach VMs on a laptop,
+  but the VMs can reach GitHub.
+
+### Alternatives considered
+
+- **Self-hosted runner:** simpler and lighter on memory, but a runner that
+  executes repo code sits next to the cluster and holds a cluster credential.
+
+### Flow
+
+```text
+push to app repo
+  --> GitHub Actions: test, build image, push to GHCR (tag = git SHA)
+  --> Actions commits the new tag to the deploy repo (kustomize edit set image)
+  --> Argo CD in the cluster notices the change and applies it
+```
+
+- Two repos: the app repo (code and CI) and a small deploy repo (Kustomize
+  manifests). Separate repos stop CI's own commit from triggering CI again.
+- Public GHCR images need no pull secret; private ones do.
+
+### Known limitation
+
+Argo CD polls the repo about every three minutes by default (to verify), so a
+deploy is not instant. Trigger a manual sync when impatient.
+
+### Week-one spike
+
+Install Argo CD in its minimal form (verify what the core install includes)
+once the cluster is up, with Prometheus, Grafana and the app running.
+Sample `available` memory on each worker every few seconds for 60 minutes or
+more, including at least one forced Argo CD sync and one load run.
+
+- **Pass:** the lowest `available` stays at or above 500 MB on both workers,
+  and there are zero OOM kills in the kernel log, and zero pod evictions
+  in cluster events.
+- **Fail:** any of those three fails. OOM kills and evictions fail the spike
+  whatever the number says. Switch to the self-hosted runner and record the
+  measurements as the reason.
+- Record the real minimum even on a pass. The 500 MB threshold is
+  **provisional**: a judgment about headroom, not a measured value.
+
+### Risks
+
+| Risk | Likelihood | Impact | How we would notice | Mitigation |
+|---|---|---|---|---|
+| Worker memory too tight for Argo CD + Prometheus + app | Medium | High | Spike rule fails | Fall back to a self-hosted runner |
+| Host runs out of memory, kernel kills a VM | Medium | High | A VM vanishes; low `available` in `free -h` | Browsers closed during lab sessions |
+| Argo CD self-heal reverts injected faults | High, if enabled | Medium | A fault disappears within minutes | Inject via Git, or disable self-heal per experiment |
+| Deploy-repo token expires | Medium | Low | CI succeeds, cluster never updates | Calendar reminder; set expiry deliberately |
+| GHCR or internet down during an experiment | Low | Medium | `ImagePullBackOff` | Pre-pull images; use a public repo |
+| Argo CD learning eats time | Medium | Medium | Behind the milestone schedule | Cut order in section 7 |
+
+Likelihood and impact ratings are judgments, not measurements.
+
+### Decision log
+
+- Chose: GitOps with Argo CD.
+- Considered: a self-hosted runner.
+- Cost: more memory and one more component to learn and debug.
+- Why: CI holds no cluster credential, and the cluster only needs outbound access.
+### Decision: Gitops with ArgoCD. Fallback: a self hoted Github runner on one worker
+In a pull-based deployment model, the continuous integration (CI) pipeline does not store or use cluster credentials. Instead, the cluster pulls configuration updates directly from the deployment repository using a read-only token (or unauthenticated access if the repository is public).
+
+This architecture provides two primary advantages:
+
+    Reduced credential exposure: Secrets are shifted and scoped to lower privilege levels rather than eliminated. The cluster only requires read access to the repository, while the CI pipeline only requires write access scoped specifically to that single deployment repository.
+
+    Outbound-only network access: The cluster initiates all connections outbound to fetch updates and requires no inbound network exposure. This allows external CI runners (such as GitHub Actions) to trigger deployments without needing direct network reachability to local or private virtual machines.
+
