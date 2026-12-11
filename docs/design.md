@@ -347,3 +347,46 @@ Write a hypothesis before each run: what you expect and where you will see it
 - Cost: no DNS or GitOps-failure findings unless time allows.
 - Why: the chosen five cover node failure, a Service bug, a resource limit and
   the network, which fits the cloud-networking direction.
+
+## Section 7: Milestones and cut line
+
+| # | Milestone | Done when | Estimate |
+|---|---|---|---|
+| M1 | 3-VM cluster, scripted | The script rebuilds it from scratch; 3 nodes Ready; memory and disk checked inside the VMs | Week 1 |
+| M2 | App and manifests | `api` to `backend` to `redis` works across nodes; replicas spread; `api` returns 5xx when `backend` fails | Weeks 1-2 |
+| M3 | CI/CD with GitOps | A push builds, tests, pushes to GHCR and updates the deploy repo; Argo CD applies it; spike result recorded | Weeks 2-3 |
+| M4 | Observability and baseline | Dashboard, SLO and alert exist; one-hour baseline recorded; SLO set from it | Weeks 3-4 |
+| M5 | Failures and runbook | Faults 2, 3, 5a, 5b and 6 run with postmortems; runbook for the most common failure | Weeks 4-5 |
+| M6 | Write-up | README, architecture diagram, dev.to post | Week 6 |
+| Side item | Terraform mini-item | `apply` and `destroy` work against LocalStack; README maps it to what was built by hand and states LocalStack's limits | About 2 days |
+
+Week numbers are estimates, probably optimistic for a first Kubernetes build.
+
+### Cut order if behind
+
+1. Dashboard polish
+2. Stretch faults 1, 4 and 7
+3. A second alert (restarts)
+4. Terraform mini-item
+
+### Never cut
+
+The design doc, the CI/CD pipeline, the postmortems, the write-up.
+
+### Checkpoint
+
+End of week 3. If M3 is not finished, cut from the list above before starting M4.
+
+### Terraform mini-item scope
+
+A VPC with two subnets, a security group and an S3 bucket with a simple policy,
+run against LocalStack and not while the cluster is up (memory). Check
+LocalStack's current free-tier and sign-up terms first. If it needs a card, the
+item becomes local-resources-only, which is weaker.
+
+### Decision log
+
+- Chose: a fixed six-week scope with an explicit cut order.
+- Considered: a looser plan with no cut line.
+- Cost: some interesting extras are cut early.
+- Why: findings need time to write up, and the cut line protects that time.
