@@ -390,3 +390,10 @@ item becomes local-resources-only, which is weaker.
 - Considered: a looser plan with no cut line.
 - Cost: some interesting extras are cut early.
 - Why: findings need time to write up, and the cut line protects that time.
+
+
+### Verified
+
+- `lab-cp` (Ubuntu 24.04, 2 GB) has no swap (checked with `free -h` inside the VM).
+- Idle baseline of one such VM: about 325 MiB memory used, 1.9 GiB disk used
+  (before any Kubernetes components are installed).
