@@ -1,0 +1,7 @@
+# credentials: never commit
+*.kubeconfig
+kubeconfig*
+admin.conf
+k8s-reliability-lab.conf
+join*
+*.log
