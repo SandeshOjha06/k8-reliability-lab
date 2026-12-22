@@ -397,3 +397,35 @@ item becomes local-resources-only, which is weaker.
 - `lab-cp` (Ubuntu 24.04, 2 GB) has no swap (checked with `free -h` inside the VM).
 - Idle baseline of one such VM: about 325 MiB memory used, 1.9 GiB disk used
   (before any Kubernetes components are installed).
+
+## 8. M1 results (cluster)
+
+### What was built
+- Three Multipass VMs on Ubuntu 24.04: `lab-cp` (control plane), `lab-w1`, `lab-w2`.
+- Kubernetes v1.37.4, containerd 2.3.8, runc 1.6.0, Flannel v0.28.11.
+- `cluster/up.sh` builds everything. `cluster/down.sh` destroys it and removes the lab kubeconfig.
+
+### Rebuild test (destroy, rebuild, smoke test)
+| Stage | Time |
+|---|---|
+| VM launch (image cached) | about 4m37s |
+| Node prep: lab-cp / lab-w1 / lab-w2 | 4m44s / 5m23s / 1m15s |
+| kubeadm init | 1m32s |
+| Flannel, worker join, nodes Ready | about 1m05s |
+| **Total, warm image cache** | **18m39s** |
+
+- All three nodes `Ready`. Cross-node pod ping: 3 of 3 packets, 0% loss.
+- No StorageClass exists. Redis storage therefore needs its own PV (see section 3).
+- No bootstrap tokens remain after the build.
+- **Cold-cache time is not a single number.** It adds the Ubuntu image download, which I saw take anywhere from a few minutes to 17 minutes, depending on the network.
+
+### Problems found and fixed
+1. **Worker join failed.** Previously, `up.sh` wrote the `kubeadm` join command to a temporary file under the host's `/tmp` and tried to pass it to each worker with `multipass transfer`. Because Multipass runs as a confined snap, it cannot read files from the host's `/tmp`, so the transfer failed before the worker could join. Fix: the join command is piped from the control plane straight into each worker over stdin. No token file is written.
+2. **"Hash mismatch" on image launch.** Multipass reported a SHA-256 mismatch on `ubuntu-24.04-server-cloudimg-amd64.img` (expected `ce8aacfc...`, got `5299fca8...`). Independent checks against `cloud-images.ubuntu.com` confirmed the upstream `SHA256SUMS` and stream metadata both matched `ce8aacfc...`. The `multipassd` logs showed `Qt error OperationCanceledError` interrupting the download after 2m13s, after which Multipass fell back to the cache and hashed the partial file (the same pattern happened earlier with `HostNotFoundError` hashing a 0-byte file). Once a download completed uninterrupted, hash verification passed and the image was cached. No code change was needed.
+3. **A DNS failure killed node prep.** `prep-node.sh` aborted on `lab-cp` with `curl: (6) Could not resolve host: prod-cdn.packages.k8s.io` while fetching the Kubernetes apt key, causing `gpg: no valid OpenPGP data found`. Immediately afterward, lookups succeeded 5/5 on `lab-cp`, `lab-w1`, and the host, showing the failure was intermittent. `prep-node.sh` already retried `apt-get` calls, so retrying `curl` handles transient DNS/network blips instead of failing a multi-minute rebuild. Fix: added `curl --retry 10 --retry-delay 5 --retry-all-errors` to the five downloads in `prep-node.sh`.
+
+### Not verified
+- Whether any of the new curl retries has fired yet.
+- Where the DNS failure came from: the host uplink, Multipass's DNS forwarder, or the VM's resolver.
+- The control plane IP **changes on every rebuild** (10.178.1.213 at M1, 10.178.1.217 after this rebuild). Etcd embeds this IP, so any IP change needs a rebuild.
+- Memory and disk numbers carried over from M1 (control plane 831 MiB used, workers about 450 MiB used, about 2.9 GiB host memory free with all VMs running) have not been re-measured on this rebuild.
