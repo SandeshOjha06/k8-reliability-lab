@@ -76,14 +76,11 @@ grep -q "\"Network\": \"$POD_CIDR\"" "$TMP/kube-flannel.yml" || die "Flannel man
 kubectl apply -f "$TMP/kube-flannel.yml" >/dev/null
 
 log "joining workers"
-multipass exec "$CP" -- sudo kubeadm token create --print-join-command > "$TMP/join.sh"
 for w in "${WORKERS[@]}"; do
-  multipass transfer "$TMP/join.sh" "$w:/tmp/join.sh"
-  if ! multipass exec "$w" -- sudo bash -c 'umask 077; bash /tmp/join.sh > /root/join.log 2>&1; rc=$?; rm -f /tmp/join.sh; exit $rc'; then
-    multipass exec "$w" -- sudo grep -i -E 'error|fail' /root/join.log | head -n 10 >&2 || true
+  if ! multipass exec "$CP" -- sudo kubeadm token create --print-join-command | \
+       multipass exec "$w" -- sudo bash -c 'umask 077; bash -s > /root/join.log 2>&1; rc=$?; if [ $rc -ne 0 ]; then grep -i -E "error|fail" /root/join.log | head -n 10 >&2 || true; fi; rm -f /root/join.log; exit $rc'; then
     die "join failed on $w"
   fi
-  multipass exec "$w" -- sudo rm -f /root/join.log
 done
 
 log "waiting for all nodes to be Ready"
