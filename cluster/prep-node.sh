@@ -35,15 +35,15 @@ apt_retry install -y apt-transport-https ca-certificates curl gpg
 
 echo "==> containerd ${CONTAINERD_VERSION}"
 cd /tmp
-curl -fLO "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz"
-curl -fLO "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum"
+curl --retry 10 --retry-delay 5 --retry-all-errors -fLO "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz"
+curl --retry 10 --retry-delay 5 --retry-all-errors -fLO "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum"
 sha256sum -c "containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz.sha256sum"
 tar -xzf "containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz" -C /usr/local
 mkdir -p /usr/local/lib/systemd/system
-curl -fL -o /usr/local/lib/systemd/system/containerd.service "https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service"
+curl --retry 10 --retry-delay 5 --retry-all-errors -fL -o /usr/local/lib/systemd/system/containerd.service "https://raw.githubusercontent.com/containerd/containerd/v${CONTAINERD_VERSION}/containerd.service"
 
 echo "==> runc ${RUNC_VERSION}"
-curl -fLO "https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.amd64"
+curl --retry 10 --retry-delay 5 --retry-all-errors -fLO "https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.amd64"
 echo "${RUNC_SHA256}  runc.amd64" | sha256sum -c
 install -m 755 runc.amd64 /usr/local/sbin/runc
 
@@ -57,7 +57,7 @@ systemctl enable --now containerd
 
 echo "==> kubernetes packages ${K8S_PKG_VERSION}"
 mkdir -p -m 755 /etc/apt/keyrings
-curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/Release.key" | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+curl --retry 10 --retry-delay 5 --retry-all-errors -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/Release.key" | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
 apt_retry update
 apt_retry install -y "kubelet=${K8S_PKG_VERSION}" "kubeadm=${K8S_PKG_VERSION}" "kubectl=${K8S_PKG_VERSION}"
