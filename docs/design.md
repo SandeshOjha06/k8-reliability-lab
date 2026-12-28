@@ -429,3 +429,113 @@ item becomes local-resources-only, which is weaker.
 - Where the DNS failure came from: the host uplink, Multipass's DNS forwarder, or the VM's resolver.
 - The control plane IP **changes on every rebuild** (10.178.1.213 at M1, 10.178.1.217 after this rebuild). Etcd embeds this IP, so any IP change needs a rebuild.
 - Memory and disk numbers carried over from M1 (control plane 831 MiB used, workers about 450 MiB used, about 2.9 GiB host memory free with all VMs running) have not been re-measured on this rebuild.
+
+## 9. M2: application design
+
+### 9.1 Components and API
+
+Request path: `loadgen → api → backend → redis`. Each hop goes through a Kubernetes Service. api and backend run two replicas each, spread across the workers. Redis runs one replica.
+
+**Validation (shared, `internal/validate`).** An item id is 1–64 characters, each a letter, digit, underscore or hyphen. api checks it before building the backend URL, and backend checks it again. Checking in `api` rejects bad input at the edge before spending a network hop or interpolating untrusted characters into the backend URL path. Checking again in `backend` is defence in depth: `backend` can be reached directly via `kubectl port-forward` (or by tests/other callers) and owns the Redis key namespace.
+
+**api** (:8080)
+| Endpoint | Behaviour |
+|---|---|
+| `GET /api/items/{id}` | Validates id, calls backend `GET /items/{id}`, passes the result through |
+| `PUT /api/items/{id}` | Validates id, forwards the body to backend `PUT /items/{id}` |
+| `/healthz`, `/readyz`, `/metrics` | Probes and scrape; not counted in the SLI |
+
+**backend** (:8081)
+| Endpoint | Behaviour |
+|---|---|
+| `GET /items/{id}` | Reads `item:<id>` from Redis; 200 `{"id","value"}` |
+| `PUT /items/{id}` | Body `{"value": string}`, max 1 KiB, unknown fields and trailing data rejected; writes Redis; 200 `{"id","value"}` |
+| `POST /admin/slow?delay=…`, `DELETE /admin/slow` | Adds latency to every `/items` request on this replica; held in memory |
+| `POST /admin/alloc?mb=N`, `POST /admin/free` | Holds memory, touching every page; total held is capped at 256 MiB (400 beyond the cap) |
+| `/healthz`, `/readyz`, `/metrics` | Probes and scrape |
+
+Admin endpoints are reachable only through `kubectl port-forward`. They have no authentication, which is a stated non-goal.
+
+**loadgen** sends requests to api at a fixed rate (20 per second to start), whatever the responses are (open loop), with a 2 s client timeout. At 20 requests per second that bounds in-flight requests to about 40. The timeout exceeds api's 1 s backend timeout so that api's 504 can be observed. loadgen writes an id before it reads it, so a 404 is not mistaken for a failure.
+
+**Errors**
+| Condition | backend | api | loadgen records |
+|---|---|---|---|
+| Normal | 200 | 200 | ok |
+| Unknown id | 404 | 404 | http_4xx |
+| Bad id, bad body, oversized body | 400 | 400 | http_4xx |
+| Redis error or slower than 500 ms | 503 | 502 | http_5xx |
+| backend unreachable or no endpoints | n/a | 502 | http_5xx |
+| backend slower than api's 1 s timeout | n/a | 504 | http_5xx |
+| api's Service has no pods (fault 3) | n/a | n/a, never reached | conn_error |
+
+Cancelled requests are treated like timeouts and return 503 in backend. If a caller cancels before `backend` finishes talking to Redis, the request was not served, so `503` keeps error handling to one simple failure path instead of inventing extra non-standard codes (and when a client truly disconnects, it never reads the response anyway).
+
+A handler panic before any write makes net/http close the connection with no response. The server-side counter records 500 and a client sees a connection error. Verified by test? Partially: `TestInstrumentPanicRecords500AndRepanics` verifies the `500` counter and re-panic via `httptest.NewRecorder()`; the closed TCP connection from `net/http.Server` has not been tested over a live socket.
+
+### 9.2 Metrics exposed
+
+| Metric | Type | Labels |
+|---|---|---|
+| `http_requests_total` | counter | `service`, `route`, `method`, `code` |
+| `http_request_duration_seconds` | histogram | `service`, `route` |
+| `backend_injected_delay_seconds` | gauge | none |
+| `backend_allocated_bytes` | gauge | none |
+| `loadgen_requests_total` | counter | `result`: ok, http_5xx, http_4xx, conn_error, timeout |
+| `loadgen_request_duration_seconds` | histogram | none |
+
+- `route` is the route pattern, never the raw path, to keep label values bounded.
+- Histogram buckets include `0.3` (`.005 .01 .025 .05 .1 .2 .3 .5 1 2.5`), because SLI 2 is "fraction under 300 ms".
+- Probes and `/metrics` are not instrumented. Neither are `/admin/*`.
+- Go runtime and process metrics come from the client library's default collectors.
+- Each service builds its own `obs.Metrics` instance (no package-level global).
+
+**Two views of one system.** api-side metrics count only requests that reach api. loadgen counts what a user experiences. **Fault 3** (wrong selector on api's Service): api's counters stop moving, the availability ratio has no data, and the burn-rate alert on api-side metrics cannot fire, while loadgen's `conn_error` rate rises. Keeping the SLI alert on `api`-side metrics for the experiment reproduces a real production blind spot (`0/0` evaluates to `NaN`, not `100%`), so the postmortem can demonstrate the silent alert and propose alerting on `loadgen`'s outside-in view as the fix. See section 5 for the Prometheus side (scrape, retention, alert rules).
+
+### 9.3 Kubernetes layout
+
+```text
+deploy repo
+  base/  api/ backend/ redis/ loadgen/   (Deployment + Service each; redis also StorageClass, PV, PVC)
+  overlays/lab/  kustomization.yaml       (image tags, replica counts)
+```
+- One namespace, `lab`.
+- **Probes** are process-only for both services. Keeping probes process-only prevents a slow or failing dependency from pulling all pods out of Endpoints and hiding `5xx` errors behind an empty Service; the cost is that a pod stays in rotation even when it cannot serve traffic cleanly.
+- **Rollouts:** `maxUnavailable: 0`, `maxSurge: 1`.
+- **Shutdown:** SIGTERM triggers `http.Server.Shutdown`, draining in-flight requests. The window where Kubernetes still routes new connections to a terminating pod is not covered by that. Whether a `preStop` sleep is needed is decided after exit check 5.
+- **Resources (starting values, to be tuned by measurement):** api and backend 20m CPU / 32 Mi requests, 128 Mi memory limit; redis 50m / 64 Mi, 128 Mi limit; loadgen 10m / 16 Mi, 64 Mi limit. No CPU limits, because throttling would blur latency findings.
+- **Spread:** api and backend use `topologySpreadConstraints` over hostnames, `maxSkew: 1`. What replacement pods do after a worker dies is a hypothesis for fault 2a.
+- **Redis storage.** The cluster has no StorageClass (confirmed after the rebuild). Redis uses a static `local` PV on lab-w1 with node affinity, a StorageClass with no provisioner, and a Recreate rollout strategy. `up.sh` creates the directory on lab-w1 only, so `prep-node.sh` stays identical on every node. The path appears in both `up.sh` and the PV manifest. A static `local` PV gives Redis persistent storage across pod restarts without running a heavy storage controller (like Longhorn or Rook) on tight 2.5 GiB worker VMs.
+- **Placement:** loadgen is pinned to lab-w1 so it keeps measuring when lab-w2 is killed in fault 2a.
+- **Known limitation, untested:** losing lab-w1 takes out the data tier. Fault 2b is not run.
+
+### 9.4 Images and registry
+- App repo `k8s-reliability-lab-app`: `cmd/api`, `cmd/backend`, `cmd/loadgen`, `internal/{obs,validate,backend,…}`, one Dockerfile.
+- Go 1.26 (`go.mod`). Pulling `github.com/prometheus/client_golang@v1.25.0` required Go >= 1.26.0 and switched the toolchain to `go1.26.12`; accepting it keeps current dependencies without pinning an older client library. The builder image must be Go 1.26, and CI must use Go 1.26.
+- Dependencies: standard library mux, `go-redis` v9, the Prometheus client library.
+- Images `ghcr.io/sandeshojha06/lab-api`, `lab-backend`, `lab-loadgen`. Tag `sha-<7 chars of commit>`, never `latest`. Packages are set to public after the first push, so the cluster needs no pull secret and no long-lived registry credentials sit in the lab VMs.
+- The first push is manual, before CI exists.
+
+### 9.5 Decisions
+| ID | Decision | Date | Reasoning |
+|---|---|---|---|
+| A | Probes check the process only | 2026-12-22 | Keeps dependency failures visible as `5xx` rather than emptying Service endpoints. |
+| B | In-cluster open-loop loadgen | 2026-12-22 | Sends fixed-rate traffic regardless of latency/errors and captures the outside-in view from inside the cluster. |
+| C | Static local PV for Redis | 2026-12-22 | Cluster has no StorageClass; avoids running a heavyweight dynamic provisioner on 2.5 GiB workers. |
+| D | Public GHCR packages | 2026-12-22 | Removes pull secrets from the lab cluster for non-sensitive learning images. |
+| E | Repos: hub, `-app`, `-deploy` | 2026-12-22 | Separates docs/cluster bootstrap, app code/CI, and Kustomize manifests so CI commits don't re-trigger CI. |
+| F | Fault 3 breaks api's Service | 2026-12-22 | Demonstrates the `0/0 → NaN` silent-alert blind spot when server-side metrics receive no traffic. |
+| G | Go 1.26 accepted | 2026-12-24 | Required by `prometheus/client_golang@v1.25.0`; easier than pinning an older dependency. |
+
+### 9.6 M2 exit checks (each needs pasted output)
+1. `kubectl get pods -o wide -n lab`: api and backend each have two pods on different workers; redis and loadgen are on lab-w1; all Ready.
+2. GET and PUT through `kubectl port-forward` return the expected codes.
+3. `/admin/slow` and `/admin/alloc` change behaviour, and `/metrics` shows the matching series.
+4. Stopping redis makes api return 502, not hang.
+5. Deleting one backend pod causes no long run of 5xx. Hypothesis: in-flight requests drain cleanly via `http.Server.Shutdown`, but a few new requests may fail during the brief race between `SIGTERM` and EndpointSlice propagation; if so, add a `preStop` sleep.
+
+### 9.7 Not verified
+- That `preStop` sleep handling is available in Kubernetes 1.37.4.
+- Whether a Service with no endpoints refuses connections (the fault 3 prediction).
+- The 256 MiB total cap and `mb=200` actually triggering an OOM kill under the 128 Mi limit.
+
